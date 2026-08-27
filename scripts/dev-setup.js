@@ -33,10 +33,15 @@ if (!fs.existsSync(frontendModules)) {
 }
 
 // 3. Pre-download Demucs model (required for dub workflow)
+// 使用 venv 内的 python（与 start-backend.js 保持一致），系统 python 没有安装项目依赖
+const pythonPath = os.platform() === 'win32'
+  ? path.join(venv, 'Scripts', 'python.exe')
+  : path.join(venv, 'bin', 'python');
 console.log('[setup] Checking Demucs model...');
 try {
-  execSync(
-    'python -c "from demucs.pretrained import get_model; get_model(\'htdemucs\'); print(\'[setup] Demucs htdemucs model ready.\')"',
+  execFileSync(
+    pythonPath,
+    ['-c', "from demucs.pretrained import get_model; get_model('htdemucs'); print('[setup] Demucs htdemucs model ready.')"],
     { stdio: 'inherit', cwd: root, timeout: 180000 }
   );
 } catch (e) {
