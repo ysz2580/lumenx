@@ -410,7 +410,16 @@ export default function CastWorkbenchModal({ isOpen, kind, entityId, onClose }: 
                 !currentFav,
             );
             updateProject(currentProject.id, updated);
-        } catch { /* silent — non-critical */ }
+        } catch (err: any) {
+            // Non-critical operation, but surface the error instead of failing
+            // silently — a silent catch made it look like the star was broken.
+            const detail = err?.response?.data?.detail || err?.message || "favorite failed";
+            toast.error(t("toastSelectErr"), {
+                projectId: currentProject.id,
+                projectTitle: currentProject.title,
+                body: String(detail),
+            });
+        }
     };
 
     const filteredVariants = galleryFilter === "favorited"
