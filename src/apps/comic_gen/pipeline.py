@@ -2770,6 +2770,9 @@ class ComicGenPipeline:
                 subprocess.run(mux_cmd, check=True, capture_output=True, timeout=60)
             else:
                 delay_str = f"{offset_ms}|{offset_ms}"
+                # apad pads silence indefinitely; -shortest bounds the output
+                # to the video duration, otherwise ffmpeg never terminates and
+                # the subprocess timeout kills it mid-encode.
                 cmd = [
                     ffmpeg_path, "-y",
                     "-i", video_path,
@@ -2778,6 +2781,7 @@ class ComicGenPipeline:
                     f"[1:a]adelay={delay_str}[tts];[tts]apad[out]",
                     "-map", "0:v",
                     "-map", "[out]",
+                    "-shortest",
                     "-c:v", "copy",
                     "-c:a", "aac", "-b:a", "192k",
                     "-movflags", "+faststart",
@@ -2790,6 +2794,9 @@ class ComicGenPipeline:
             stderr_msg = e.stderr.decode() if e.stderr else "No error output"
             logger.error(f"[DUB] FFmpeg failed: {stderr_msg[:400]}")
             raise RuntimeError(f"Audio dubbing failed: {stderr_msg[:200]}")
+        except subprocess.TimeoutExpired:
+            logger.error("[DUB] FFmpeg dubbing timed out")
+            raise RuntimeError("Audio dubbing timed out while running FFmpeg")
         finally:
             import shutil
             shutil.rmtree(work_dir, ignore_errors=True)
