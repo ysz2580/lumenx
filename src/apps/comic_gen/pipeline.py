@@ -3584,32 +3584,58 @@ class ComicGenPipeline:
     def get_script(self, script_id: str) -> Optional[Script]:
         return self.scripts.get(script_id)
 
-    def _select_variant_in_asset(self, image_asset: Any, variant_id: str) -> Any:
-        """Helper to select a variant in an ImageAsset. Returns the selected variant if found."""
-        if not image_asset or not image_asset.variants:
+    @staticmethod
+    def _variants_of(asset: Any):
+        """Return the image variant list of a legacy ImageAsset (.variants) or
+        an R2V v2 AssetUnit (.image_variants); None when the asset is missing."""
+        if asset is None:
             return None
-            
-        for variant in image_asset.variants:
+        return getattr(asset, "variants", None) or getattr(asset, "image_variants", None)
+
+    def _select_variant_in_asset(self, image_asset: Any, variant_id: str) -> Any:
+        """Helper to select a variant in an ImageAsset or AssetUnit.
+
+        Supports both schemas: legacy ImageAsset (.variants / .selected_id)
+        and R2V v2 AssetUnit (.image_variants / .selected_image_id).
+        Returns the selected variant if found.
+        """
+        variants = self._variants_of(image_asset)
+        if not variants:
+            return None
+
+        for variant in variants:
             if variant.id == variant_id:
-                image_asset.selected_id = variant_id
+                if hasattr(image_asset, "selected_id"):
+                    image_asset.selected_id = variant_id
+                else:
+                    image_asset.selected_image_id = variant_id
                 return variant
         return None
 
     def _delete_variant_in_asset(self, image_asset: Any, variant_id: str) -> bool:
-        """Helper to delete a variant in an ImageAsset. Returns True if found and deleted."""
-        if not image_asset or not image_asset.variants:
+        """Helper to delete a variant in an ImageAsset or AssetUnit. Returns True if found and deleted."""
+        variants = self._variants_of(image_asset)
+        if not variants:
             return False
-            
-        initial_len = len(image_asset.variants)
-        image_asset.variants = [v for v in image_asset.variants if v.id != variant_id]
-        
-        if len(image_asset.variants) < initial_len:
+
+        is_legacy = hasattr(image_asset, "selected_id")
+        selected_id = image_asset.selected_id if is_legacy else image_asset.selected_image_id
+
+        initial_len = len(variants)
+        remaining = [v for v in variants if v.id != variant_id]
+        if is_legacy:
+            image_asset.variants = remaining
+        else:
+            image_asset.image_variants = remaining
+
+        if len(remaining) < initial_len:
             # If we deleted the selected one, select the last one or None
-            if image_asset.selected_id == variant_id:
-                if image_asset.variants:
-                    image_asset.selected_id = image_asset.variants[-1].id
+            if selected_id == variant_id:
+                new_selected = remaining[-1].id if remaining else None
+                if is_legacy:
+                    image_asset.selected_id = new_selected
                 else:
-                    image_asset.selected_id = None
+                    image_asset.selected_image_id = new_selected
             return True
         return False
 
@@ -3657,11 +3683,18 @@ class ComicGenPipeline:
                             target_asset.reference_sheet.selected_image_id = variant.id
                         target_asset.image_url = variant.url
                 else:
-                    # Legacy fallback: search all assets (for backward compatibility)
-                    variant = self._select_variant_in_asset(target_asset.full_body_asset, variant_id)
+                    # Fallback: search all assets. reference_sheet first since
+                    # the CastWorkbench (R2V v2) writes variants there; then the
+                    # legacy three-asset split for backward compatibility.
+                    variant = self._select_variant_in_asset(getattr(target_asset, "reference_sheet", None), variant_id)
                     if variant:
-                        target_asset.full_body_image_url = variant.url
                         target_asset.image_url = variant.url
+
+                    if not variant:
+                        variant = self._select_variant_in_asset(target_asset.full_body_asset, variant_id)
+                        if variant:
+                            target_asset.full_body_image_url = variant.url
+                            target_asset.image_url = variant.url
 
                     if not variant:
                         variant = self._select_variant_in_asset(target_asset.three_view_asset, variant_id)
@@ -3730,7 +3763,16 @@ class ComicGenPipeline:
         if asset_type == "character":
             target_asset = next((c for c in script.characters if c.id == asset_id), None)
             if target_asset:
-                if self._delete_variant_in_asset(target_asset.full_body_asset, variant_id):
+                reference_sheet = getattr(target_asset, "reference_sheet", None)
+                if self._delete_variant_in_asset(reference_sheet, variant_id):
+                    # R2V v2 canonical unit — sync legacy image_url
+                    if reference_sheet.selected_image_id:
+                        selected = next((v for v in reference_sheet.image_variants if v.id == reference_sheet.selected_image_id), None)
+                        target_asset.image_url = selected.url if selected else None
+                    else:
+                        target_asset.image_url = None
+
+                elif self._delete_variant_in_asset(target_asset.full_body_asset, variant_id):
                     # Sync legacy if needed
                     if target_asset.full_body_asset.selected_id:
                         selected = next((v for v in target_asset.full_body_asset.variants if v.id == target_asset.full_body_asset.selected_id), None)
@@ -3816,10 +3858,12 @@ class ComicGenPipeline:
         return script
 
     def _set_variant_favorite(self, image_asset: Any, variant_id: str, is_favorited: bool) -> bool:
-        """Helper to set favorite status of a variant. Returns True if found."""
-        if not image_asset or not image_asset.variants:
+        """Helper to set favorite status of a variant. Returns True if found.
+        Works with both ImageAsset (.variants) and AssetUnit (.image_variants)."""
+        variants = self._variants_of(image_asset)
+        if not variants:
             return False
-        for v in image_asset.variants:
+        for v in variants:
             if v.id == variant_id:
                 v.is_favorited = is_favorited
                 return True
@@ -3835,15 +3879,20 @@ class ComicGenPipeline:
         if asset_type == "character":
             target_asset = next((c for c in script.characters if c.id == asset_id), None)
             if target_asset:
-                if generation_type == "full_body":
+                if generation_type == "reference_sheet":
+                    found = self._set_variant_favorite(getattr(target_asset, "reference_sheet", None), variant_id, is_favorited)
+                elif generation_type == "full_body":
                     found = self._set_variant_favorite(target_asset.full_body_asset, variant_id, is_favorited)
                 elif generation_type == "three_view":
                     found = self._set_variant_favorite(target_asset.three_view_asset, variant_id, is_favorited)
                 elif generation_type == "headshot":
                     found = self._set_variant_favorite(target_asset.headshot_asset, variant_id, is_favorited)
                 else:
-                    # Try all character assets
-                    found = self._set_variant_favorite(target_asset.full_body_asset, variant_id, is_favorited) or \
+                    # Try all character assets. reference_sheet first since the
+                    # CastWorkbench (R2V v2) writes variants there; fall back to
+                    # the legacy three-asset split for older projects.
+                    found = self._set_variant_favorite(getattr(target_asset, "reference_sheet", None), variant_id, is_favorited) or \
+                            self._set_variant_favorite(target_asset.full_body_asset, variant_id, is_favorited) or \
                             self._set_variant_favorite(target_asset.three_view_asset, variant_id, is_favorited) or \
                             self._set_variant_favorite(target_asset.headshot_asset, variant_id, is_favorited)
         
